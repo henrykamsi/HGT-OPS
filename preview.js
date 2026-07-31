@@ -1,273 +1,295 @@
 /**
- * Standalone visual harness for the materials subsystem.
+ * Standalone visual harness for the weapons subsystem.
  *
- * The rest of the engine is owned by other agents and may be stubbed at any
- * moment, so this page boots *only* materials against a minimal renderer,
- * physical sun/sky and a PMREM environment. It is a development tool: nothing
- * in the game imports it and it is not part of the production bundle.
+ * The game scene is dark, cluttered and owned by other agents, which makes it a
+ * poor place to judge a weapon model. This page boots ONLY materials + the
+ * viewmodel against a small studio rig, so silhouette, proportion, chamfers,
+ * texel density and hand posing can be reviewed honestly.
  *
- *   /src/materials/preview.html?view=board|wall|street|closeup|grazing
+ *   /src/weapons/preview.html?w=rifle&view=hero
+ *
+ * views: hero | side | top | muzzle | optic | grip | stock | hands | fp | ads |
+ *        sprint | reload | inspect
+ * Dev tool: nothing in the game imports it.
  */
 import * as THREE from 'three';
-import { MaterialSystem } from './index.js';
+import { MaterialSystem } from '../materials/index.js';
+import { Rng } from '../core/rng.js';
+import { WeaponMaterials } from './materials.js';
+import { Viewmodel } from './viewmodel.js';
+import { WEAPON_DEFS } from './defs.js';
+import { buildRifle } from './models/rifle.js';
+import { buildSmg } from './models/smg.js';
+import { buildPistol } from './models/pistol.js';
 
 const params = new URLSearchParams(location.search);
-const VIEW = params.get('view') ?? 'board';
+const WEAPON = params.get('w') ?? 'rifle';
+const VIEW = params.get('view') ?? 'hero';
+const TIME = Number(params.get('t') ?? 0);
+const ARMS = params.get('arms') !== '0';
 
 const canvas = document.getElementById('c');
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
 renderer.setPixelRatio(1);
 renderer.setSize(innerWidth, innerHeight, false);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.0;
+renderer.toneMappingExposure = 1.15;
 renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
 const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.05, 400);
+const camera = new THREE.PerspectiveCamera(38, innerWidth / innerHeight, 0.004, 60);
 
-// ---------------------------------------------------------------- sky ------
+/* ----------------------------------------------------------------- studio -- */
 const skyMat = new THREE.ShaderMaterial({
   side: THREE.BackSide,
   depthWrite: false,
-  uniforms: {
-    uSun: { value: new THREE.Vector3(0.42, 0.42, 0.8).normalize() },
-    uZenith: { value: new THREE.Color(0.16, 0.31, 0.62) },
-    uHorizon: { value: new THREE.Color(0.72, 0.74, 0.72) },
-    uGround: { value: new THREE.Color(0.19, 0.16, 0.13) },
-  },
+  uniforms: { uSun: { value: new THREE.Vector3(-0.35, 0.6, 0.72).normalize() } },
   vertexShader: `varying vec3 vD; void main(){ vD = position; gl_Position = (projectionMatrix * modelViewMatrix * vec4(position,1.0)).xyww; }`,
   fragmentShader: `
-    varying vec3 vD; uniform vec3 uSun, uZenith, uHorizon, uGround;
+    varying vec3 vD; uniform vec3 uSun;
     void main(){
       vec3 d = normalize(vD);
-      float t = d.y;
-      vec3 c = mix(uHorizon, uZenith, smoothstep(0.0, 0.55, t));
-      c = mix(uGround, c, smoothstep(-0.12, 0.02, t));
+      vec3 c = mix(vec3(0.30,0.33,0.38), vec3(0.10,0.14,0.22), smoothstep(0.0,0.7,d.y));
+      c = mix(vec3(0.055,0.05,0.045), c, smoothstep(-0.25,0.02,d.y));
       float s = max(dot(d, normalize(uSun)), 0.0);
-      c += vec3(1.0, 0.82, 0.6) * pow(s, 8.0) * 0.6;
-      c += vec3(1.0, 0.95, 0.85) * pow(s, 900.0) * 40.0;
-      gl_FragColor = vec4(c * 1.35, 1.0);
+      c += vec3(1.0,0.94,0.86) * pow(s, 40.0) * 1.6;
+      gl_FragColor = vec4(c, 1.0);
     }`,
 });
-const sky = new THREE.Mesh(new THREE.SphereGeometry(200, 32, 16), skyMat);
+const sky = new THREE.Mesh(new THREE.SphereGeometry(30, 32, 16), skyMat);
 sky.frustumCulled = false;
 scene.add(sky);
+
+const key = new THREE.DirectionalLight(0xfff2e0, 3.4);
+key.position.set(-2.6, 3.4, 3.0);
+scene.add(key, key.target);
+const fill = new THREE.DirectionalLight(0x9fb8dd, 1.25);
+fill.position.set(3.2, 0.6, -1.8);
+scene.add(fill);
+const rim = new THREE.DirectionalLight(0xffd9b0, 1.5);
+rim.position.set(1.4, -0.8, -3.4);
+scene.add(rim);
+scene.add(new THREE.HemisphereLight(0x91b4ff, 0x2b2620, 0.9));
 
 const pmrem = new THREE.PMREMGenerator(renderer);
 pmrem.compileEquirectangularShader();
 
-// -------------------------------------------------------------- lights -----
-const sun = new THREE.DirectionalLight(0xfff0dc, 2.6);
-sun.position.set(9, 9.5, 17);
-sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.camera.near = 0.5;
-sun.shadow.camera.far = 60;
-sun.shadow.camera.left = -12;
-sun.shadow.camera.right = 12;
-sun.shadow.camera.top = 12;
-sun.shadow.camera.bottom = -12;
-sun.shadow.bias = -0.0004;
-sun.shadow.normalBias = 0.02;
-scene.add(sun);
-scene.add(sun.target);
-
-const bounce = new THREE.DirectionalLight(0x88a0c0, 0.35);
-bounce.position.set(-8, 3, -10);
-scene.add(bounce);
-
-// ------------------------------------------------------------ materials ----
+/* -------------------------------------------------------------- materials -- */
 const materials = new MaterialSystem({ renderer });
 await materials.init({ config: { quality: 'ultra', q: { anisotropy: 16 } } });
-materials.setGroundLevel(0);
 
-const env = pmrem.fromScene(scene, 0, 0.1, 300);
+const env = pmrem.fromScene(scene, 0, 0.05, 30);
 scene.environment = env.texture;
 scene.environmentIntensity = 1.0;
 
-// --------------------------------------------------------------- scenes ----
-const disposables = [];
-function mesh(geo, mat, pos, rot) {
-  const m = new THREE.Mesh(geo, mat);
-  if (pos) m.position.fromArray(pos);
-  if (rot) m.rotation.fromArray(rot);
-  m.castShadow = true;
-  m.receiveShadow = true;
-  scene.add(m);
-  disposables.push(geo);
-  return m;
+/* -------------------------------------------------------------- viewmodel -- */
+const events = {
+  handlers: new Map(),
+  on(t, f) {
+    (this.handlers.get(t) ?? this.handlers.set(t, new Set()).get(t)).add(f);
+    return () => this.handlers.get(t)?.delete(f);
+  },
+  emit(t, p) {
+    for (const f of this.handlers.get(t) ?? []) f(p);
+  },
+};
+const ctx = {
+  scene,
+  camera,
+  viewScene: scene,
+  viewCamera: camera,
+  canvas,
+  config: { quality: 'ultra', q: { anisotropy: 16 } },
+  events,
+  time: { elapsed: 0, dt: 1 / 60, frame: 0 },
+  rng: new Rng(0xbeef1234),
+  get: (id) => (id === 'materials' ? materials : null),
+  peek: (id) => (id === 'materials' ? materials : null),
+  has: (id) => id === 'materials',
+};
+
+const mats = new WeaponMaterials(ctx);
+const vm = new Viewmodel(ctx, mats);
+const FIRST_PERSON = ['fp', 'ads', 'sprint', 'reload', 'inspect'].includes(VIEW);
+vm.trackCamera = FIRST_PERSON;
+if (!FIRST_PERSON) {
+  vm.rigOverride = { position: new THREE.Vector3(), quaternion: new THREE.Quaternion() };
 }
 
-function groundPlane(name = 'asphalt', size = 60) {
-  const g = new THREE.PlaneGeometry(size, size, 40, 40);
-  g.rotateX(-Math.PI / 2);
-  return mesh(g, materials.get(name), [0, 0, 0]);
+const builders = { rifle: buildRifle, smg: buildSmg, pistol: buildPistol };
+const stats = {};
+for (const id of ['rifle', 'smg', 'pistol']) {
+  const def = { ...WEAPON_DEFS[id] };
+  def.cycleTime = 60 / def.rpm;
+  const entry = vm.addWeapon(builders[id](), def);
+  stats[id] = entry.tris;
+}
+vm.setActive(WEAPON);
+if (!ARMS) {
+  vm.armL.root.visible = false;
+  vm.armR.root.visible = false;
 }
 
-if (VIEW === 'board') {
-  const cols = 5;
-  const board = materials.debugBoard({ columns: cols, spacing: 1.35 });
-  const rows = Math.ceil(materials.names().length / cols);
-  board.position.set((-(cols - 1) * 1.35) / 2, 0.85 + (rows - 1) * 1.35, 0);
-  scene.add(board);
-  groundPlane('concrete_floor', 40);
-  camera.position.set(0, 0.85 + ((rows - 1) * 1.35) / 2, 7.6);
-  camera.lookAt(0, 0.85 + ((rows - 1) * 1.35) / 2, 0);
-} else if (VIEW === 'flat') {
-  // Unlit channel inspection: albedo | normal | ORM for every surface.
-  const which = (params.get('m') ?? 'concrete,brick,plaster,asphalt').split(',');
-  const quad = new THREE.PlaneGeometry(1, 1);
-  which.forEach((name, row) => {
-    const set = materials.getTextureSet(name);
-    [set.albedo, set.normal, set.orm].forEach((tex, col) => {
-      const m = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
-      const q = new THREE.Mesh(quad, m);
-      q.position.set(col * 1.06 - 1.06, -row * 1.06, 0);
-      scene.add(q);
-    });
-  });
-  scene.remove(sky);
-  scene.background = new THREE.Color(0x101010);
-  camera.position.set(0, -((which.length - 1) * 1.06) / 2, 2.4 + which.length * 0.55);
-  camera.lookAt(0, -((which.length - 1) * 1.06) / 2, 0);
-} else if (VIEW === 'wall' || VIEW === 'closeup' || VIEW === 'grazing') {
-  groundPlane('asphalt', 60);
+const state = {
+  ads: VIEW === 'ads',
+  sprint: VIEW === 'sprint',
+  lowReady: false,
+  speed: 0,
+  crouch: false,
+  airborne: false,
+  trigger: false,
+  empty: false,
+};
+if (VIEW === 'reload') vm.play('reloadEmpty');
+if (VIEW === 'inspect') vm.play('inspect');
 
-  // A building corner: two brick walls, a concrete plinth, a plaster return.
-  // vertexMasks: true consumes the curvature masks baked below, so corners are
-  // worn back and creases are dirty.
-  const dbg = params.get('dbg') ?? '';
-  const M = { vertexMasks: true };
-  if (dbg.includes('nopom')) M.parallax = 0;
-  if (dbg.includes('nodetile')) M.detile = 0;
-  if (dbg.includes('noweather')) M.weather = [0, 0, 0, 0];
-  let brick = materials.get('brick', M);
-  if (dbg.includes('plain')) {
-    const set = materials.getTextureSet('brick');
-    brick = new THREE.MeshStandardMaterial({
-      map: set.albedo, normalMap: set.normal, roughnessMap: set.orm,
-      roughness: 1, metalness: 1,
-    });
-    brick.map.repeat.set(1, 1);
-  }
-  if (dbg.includes('nograd')) brick = materials.get('brick', { ...M, noGrad: true });
-  if (dbg.includes('meshuv')) brick = materials.get('brick', { ...M, uvMode: 'mesh', scale: 4 });
-  const concrete = materials.get('concrete', M);
-  const plaster = materials.get('plaster', M);
-  const wood = materials.get('wood', M);
-  const corr = materials.get('corrugated', M);
-  const painted = materials.get('metal_painted', M);
-  const rust = materials.get('metal_rust');
-  const sandbagMat = materials.get('burlap');
+// Settle the animation stack, then optionally scrub to a time.
+for (let i = 0; i < 20; i++) vm.update(1 / 60, state);
+if (VIEW === 'ads') vm.adsT = 1;
+if (TIME > 0) {
+  const steps = Math.round(TIME * 60);
+  for (let i = 0; i < steps; i++) vm.update(1 / 60, state);
+}
+vm.update(1 / 60, state);
 
-  const wallGeo = new THREE.BoxGeometry(7, 4.2, 0.42, 14, 9, 2);
-  materials.bakeMasks(wallGeo, { wear: 1, grime: 1 });
-  mesh(wallGeo, brick, [0, 2.1 + 0.35, 0]);
+/* ------------------------------------------------------------------ views -- */
+const w = vm.active;
+w.group.updateMatrixWorld(true);
+const bbox = new THREE.Box3().setFromObject(w.group);
+const centre = bbox.getCenter(new THREE.Vector3());
+const size = bbox.getSize(new THREE.Vector3());
+const span = Math.max(size.x, size.y, size.z);
 
-  const wall2 = new THREE.BoxGeometry(0.42, 4.2, 6, 2, 9, 12);
-  materials.bakeMasks(wall2, { wear: 1, grime: 1 });
-  mesh(wall2, plaster, [-3.5 + 0.21, 2.1 + 0.35, -3.2]);
-
-  const plinth = new THREE.BoxGeometry(7.4, 0.72, 0.62, 14, 3, 2);
-  materials.bakeMasks(plinth, { wear: 1, grime: 1 });
-  mesh(plinth, concrete, [0, 0.36, 0.02]);
-
-  const pillar = new THREE.BoxGeometry(0.55, 3.4, 0.55, 3, 12, 3);
-  materials.bakeMasks(pillar, { wear: 1, grime: 1 });
-  mesh(pillar, concrete, [3.9, 1.7, 1.4]);
-
-  const crate = new THREE.BoxGeometry(0.78, 0.62, 0.62, 6, 5, 5);
-  materials.bakeMasks(crate, { wear: 1, grime: 1 });
-  mesh(crate, wood, [1.55, 0.31, 1.5], [0, 0.34, 0]);
-  mesh(crate.clone(), wood, [1.35, 0.93, 1.62], [0, -0.2, 0.03]);
-
-  const sheet = new THREE.BoxGeometry(2.6, 2.0, 0.05, 8, 8, 1);
-  mesh(sheet, corr, [-2.0, 1.35, 1.3], [0, 0.22, 0.04]);
-
-  const drum = new THREE.CylinderGeometry(0.31, 0.31, 0.9, 40, 3);
-  mesh(drum, rust, [2.9, 0.45, 1.9], [0, 0, 0.02]);
-
-  const bar = new THREE.BoxGeometry(0.1, 1.9, 0.1, 1, 6, 1);
-  materials.bakeMasks(bar, { wear: 1, grime: 1 });
-  mesh(bar, painted, [-0.5, 0.95, 1.9]);
-
-  const bag = new THREE.SphereGeometry(0.34, 24, 16);
-  bag.scale(1.5, 0.6, 0.9);
-  for (let i = 0; i < 5; i++) {
-    mesh(bag.clone(), sandbagMat, [-3.0 + i * 0.62, 0.2 + (i % 2) * 0.01, 2.3], [0, i * 0.13, 0]);
-  }
-  for (let i = 0; i < 4; i++) {
-    mesh(bag.clone(), sandbagMat, [-2.7 + i * 0.62, 0.58, 2.34], [0, 0.3 + i * 0.11, 0]);
-  }
-
-  if (VIEW === 'wall') {
-    camera.position.set(4.4, 1.7, 5.6);
-    camera.lookAt(-0.4, 1.5, 0.2);
-  } else if (VIEW === 'closeup') {
-    camera.fov = 40;
-    camera.position.set(0.4, 1.35, 1.05);
-    camera.lookAt(0.1, 1.15, 0.0);
-  } else {
-    // grazing: nearly parallel to the brick, to judge parallax silhouettes
-    camera.fov = 38;
-    camera.position.set(3.2, 1.25, 0.62);
-    camera.lookAt(-3.2, 1.15, 0.35);
-  }
+/**
+ * Look at a weapon-local point from a direction, fitting a sphere of `radius`
+ * metres to the SHORTER screen axis. A weapon is a long thin object on a 16:9
+ * canvas, so fitting to the vertical FOV alone leaves it tiny in frame.
+ */
+function frame(localTarget, dir, radius, fov = 38) {
+  const t = new THREE.Vector3().fromArray(localTarget);
+  camera.fov = fov;
+  const aspect = camera.aspect;
+  const halfV = (fov * 0.5 * Math.PI) / 180;
+  const halfH = Math.atan(Math.tan(halfV) * aspect);
+  // The tightest axis wins vertically; horizontally we have far more room, so
+  // fit the long axis to the horizontal field and let height take care of itself.
+  const d = radius / Math.tan(Math.min(halfV * 2.6, halfH));
+  camera.position.copy(t).addScaledVector(new THREE.Vector3().fromArray(dir).normalize(), d);
+  camera.lookAt(t);
   camera.updateProjectionMatrix();
-} else {
-  // street
-  groundPlane('asphalt', 80);
-  const sidewalk = new THREE.BoxGeometry(60, 0.18, 3.2, 30, 1, 3);
-  mesh(sidewalk, materials.get('concrete_floor'), [0, 0.09, 6.5]);
-  const sand = new THREE.PlaneGeometry(20, 14, 30, 30);
-  sand.rotateX(-Math.PI / 2);
-  mesh(sand, materials.get('sand'), [-14, 0.02, -4]);
-
-  const facade = new THREE.BoxGeometry(9, 7, 0.5, 18, 14, 2);
-  materials.bakeMasks(facade, { wear: 1, grime: 1 });
-  mesh(facade, materials.get('brick'), [-6, 3.5, 9]);
-  const facade2 = new THREE.BoxGeometry(11, 8.5, 0.5, 20, 16, 2);
-  materials.bakeMasks(facade2, { wear: 1, grime: 1 });
-  mesh(facade2, materials.get('plaster'), [6.5, 4.25, 9.2]);
-  const facade3 = new THREE.BoxGeometry(14, 6, 0.5, 24, 12, 2);
-  materials.bakeMasks(facade3, { wear: 1, grime: 1 });
-  mesh(facade3, materials.get('concrete'), [0, 3, -9]);
-
-  camera.position.set(9, 1.75, 15);
-  camera.lookAt(-3, 2.0, -2);
 }
 
-sun.target.position.set(0, 1, 0);
-sun.target.updateMatrixWorld();
+const nodes = w.model.nodes;
+const bore = nodes.muzzle[1];
+switch (VIEW) {
+  case 'hero':
+    frame([0, bore * 0.75, (bbox.min.z + bbox.max.z) * 0.5], [0.62, 0.3, 1], span * 0.6, 34);
+    break;
+  case 'side':
+    frame([0, bore * 0.7, (bbox.min.z + bbox.max.z) * 0.5], [1, 0.04, 0.02], span * 0.56, 34);
+    break;
+  case 'top':
+    frame([0, bore * 0.7, (bbox.min.z + bbox.max.z) * 0.5], [0.02, 1, 0.05], span * 0.56, 34);
+    break;
+  case 'muzzle':
+    frame(nodes.muzzle, [0.75, 0.4, 0.95], 0.075, 36);
+    break;
+  case 'optic':
+    frame(nodes.sight, [0.85, 0.42, 0.9], 0.085, 36);
+    break;
+  case 'grip':
+    frame([0, -0.02, 0.01], [1.0, 0.25, 0.75], 0.12, 38);
+    break;
+  case 'stock':
+    frame([0, bore - 0.01, 0.16], [0.9, 0.3, 0.8], 0.14, 38);
+    break;
+  case 'hands':
+    frame([0, -0.03, -0.12], [0.6, 0.15, 1.0], 0.22, 40);
+    break;
+  case 'reload':
+  case 'inspect':
+  case 'fp':
+  case 'sprint':
+    camera.position.set(0, 0, 0);
+    camera.quaternion.identity();
+    camera.fov = 60;
+    camera.updateProjectionMatrix();
+    break;
+  case 'ads':
+    camera.position.set(0, 0, 0);
+    camera.quaternion.identity();
+    camera.fov = 60 * (w.def.viewFov ?? 0.86);
+    camera.updateProjectionMatrix();
+    break;
+  default:
+    frame([0, bore, 0], [0.6, 0.35, 1], span * 0.62, 34);
+}
 
-// --------------------------------------------------------------- loop ------
+if (!FIRST_PERSON) {
+  // Static views: put the light rig in a sensible place relative to the gun.
+  key.position.copy(camera.position).add(new THREE.Vector3(-1.6, 2.4, 0.9));
+  key.target.position.copy(centre);
+  key.target.updateMatrixWorld();
+}
+
+/* ------------------------------------------------------------------ loop --- */
+/**
+ * Fixed timestep, exactly like the game's capture path (src/dev/shots.js pins
+ * `engine.step` to 1000/60 ms when `?capture=1`). This page is screenshotted by
+ * shoot.mjs after a fixed number of rAF ticks, so driving the animation stack
+ * from `performance.now()` made the grabbed pose depend on boot duration and
+ * frame pacing: the same frame index rendered different pixels run to run. The
+ * pre-roll above already scrubs with 1/60 steps, so the loop now agrees with it.
+ *
+ * `?grab=N` additionally freezes the animation after exactly N steps and only
+ * then flags `__READY__`, so every frame the screenshot RPC lands on is the same
+ * frame. Without it the grabbed pose still depended on how many rAF ticks fitted
+ * inside the RPC. `grab=0` (the default when a human opens the page) keeps the
+ * animation running forever.
+ */
+const STEP = 1 / 60;
+const GRAB = Math.max(0, Math.round(Number(params.get('grab')) || 0));
+let frames = 0;
+function tick() {
+  const dt = STEP;
+  // Held pose: `t=` scrubs to a fixed time in the pre-roll above, and `grab=`
+  // stops the clock once the capture frame is reached.
+  const frozen = TIME > 0 || (GRAB > 0 && frames >= GRAB);
+  ctx.time.elapsed += dt;
+  ctx.time.dt = dt;
+  ctx.time.frame++;
+  if (!frozen) {
+    if (VIEW === 'reload' || VIEW === 'inspect') {
+      if (!vm.clipPlaying) vm.play(VIEW === 'reload' ? 'reloadEmpty' : 'inspect');
+    }
+    vm.update(dt, state);
+  }
+  renderer.render(scene, camera);
+  if (++frames === Math.max(4, GRAB)) {
+    window.__INFO__ = {
+      weapon: WEAPON,
+      view: VIEW,
+      tris: stats,
+      calls: renderer.info.render.calls,
+      drawnTris: renderer.info.render.triangles,
+      bbox: [size.x, size.y, size.z].map((v) => +v.toFixed(3)),
+      bmin: bbox.min.toArray().map((v) => +v.toFixed(3)),
+      bmax: bbox.max.toArray().map((v) => +v.toFixed(3)),
+      rig: vm.rig.position.toArray().map((v) => +v.toFixed(3)),
+      base: vm._basePos.toArray().map((v) => +v.toFixed(3)),
+      hip: w.def.hipPos,
+      adsT: +vm.adsT.toFixed(3),
+      sprintT: +vm.sprintT.toFixed(3),
+      clip: vm.clipName,
+    };
+    window.__READY__ = true;
+  }
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
 addEventListener('resize', () => {
   renderer.setSize(innerWidth, innerHeight, false);
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
 });
-
-if ((params.get('dbg') ?? '').includes('noshadow')) renderer.shadowMap.enabled = false;
-if ((params.get('dbg') ?? '').includes('nonormal')) {
-  scene.traverse((o) => { if (o.material && o.material.normalMap) o.material.normalMap = null; });
-}
-let frames = 0;
-function tick() {
-  renderer.render(scene, camera);
-  if (++frames === 3) {
-    window.__READY__ = true;
-    window.__INFO__ = {
-      calls: renderer.info.render.calls,
-      tris: renderer.info.render.triangles,
-      textures: renderer.info.memory.textures,
-      programs: renderer.info.programs?.length ?? 0,
-    };
-  }
-  requestAnimationFrame(tick);
-}
-tick();
-
-window.__RENDERER__ = renderer;
-window.__MATERIALS__ = materials;

@@ -1,239 +1,178 @@
+import { el, setText, setStyle, setClass, clamp01, damp, ease, lerp } from './util.js';
+
 /**
- * Health, regeneration, suppression and the damage-direction model.
+ * Health feedback: the screen-space hurt state *and* the vitals widget.
  *
- * Behaviour matches the CoD contract: no health pickups, a delay after the last
- * hit, then a fast refill. Damage arriving from a direction produces an
- * indicator (angle in *view* space, so the HUD can draw it without knowing
- * anything about the player's transform) and a matching camera impulse, so a hit
- * is felt before it is read.
+ *   0-25% hurt   nothing but a faint edge darkening
+ *   25-60%       blood vignette blooms in, world desaturates
+ *   60-100%      heartbeat pulses the vignette, saturation drops hard
+ *   on hit       a 180ms directional-agnostic red flash
+ *   regen        vignette breathes out over ~2s and saturation returns
  *
- * Suppression is a separate 0..1 pool fed by near misses, hits and blasts. It
- * widens the breathing sway and adds a little shake — the same trick CoD uses to
- * make being shot at feel dangerous without taking control away.
+ * The vignette is two stacked layers pushed through an feTurbulence
+ * displacement filter (see style.js) so its edge is organic; a clean radial
+ * gradient is the single most "WebGL demo" thing a hurt overlay can do.
+ *
+ * The vitals widget lives in the bottom-LEFT of the safe area — the mirror of
+ * the ammo block — because it holds the most important number on the screen and
+ * it has to be findable. It was previously a 90px unlabelled 4-segment bar dead
+ * centre bottom, half behind the viewmodel sleeve, with a track so faint it
+ * vanished over gravel: it read as leftover debug UI. Now: label, numeric
+ * readout, a genuinely dark track behind the empty segments, and a visually
+ * distinct armour row underneath.
+ *
+ * @param {HTMLElement} parent      full-screen layer for the hurt overlays
+ * @param {HTMLElement} [chrome]    layer for the widget (fades with the HUD)
  */
+export class HealthFx {
+  constructor(parent, chrome = parent) {
+    this.bloodWrap = el('div', 'ow-blood', parent);
+    el('div', 'ow-blood-a', this.bloodWrap);
+    el('div', 'ow-blood-b', this.bloodWrap);
+    this.beat = el('div', 'ow-lowbeat', parent);
+    this.desat = el('div', 'ow-desat', parent);
+    this.flash = el('div', 'ow-hitflash', parent);
 
-import * as THREE from 'three';
-import { HEALTH } from './tuning.js';
-import { clamp01, approach, lerp, DEG } from './springs.js';
+    // ---- vitals widget ----------------------------------------------------
+    this.vitals = el('div', 'ow-vitals', chrome);
+    const head = el('div', 'ow-vt-head', this.vitals);
+    el('div', 'ow-vt-lbl', head, 'Health');
+    this.hpNum = el('div', 'ow-vt-num', head);
+    this.hpVal = el('span', null, this.hpNum, '100');
+    this.hpMax = el('i', null, this.hpNum, '/100');
+    const track = el('div', 'ow-vt-track', this.vitals);
+    this.hpFill = el('i', null, track);
+    el('u', null, track); // segment dividers, drawn over the fill
 
-export class Health {
-  constructor(ctx, rig) {
-    this.ctx = ctx;
-    this.rig = rig;
-    this.max = HEALTH.max;
-    this.value = HEALTH.max;
-    this.dead = false;
-    this.regenerating = false;
-    this.lastDamageTime = -100;
-    this.suppression = 0;
-    this.hitFlash = 0;
-
-    /** Direction indicators, oldest first. angle is radians, 0 = straight ahead. */
-    this.indicators = [];
-    for (let i = 0; i < HEALTH.indicatorMax; i++) {
-      this.indicators.push({ active: false, angle: 0, amount: 0, life: 0, worldX: 0, worldY: 0, worldZ: 0 });
+    this.armour = el('div', 'ow-armour', this.vitals);
+    el('div', 'ow-vt-lbl', this.armour, 'Armour');
+    const plates = el('div', 'ow-arm-plates', this.armour);
+    this.plates = new Array(3);
+    for (let i = 0; i < 3; i++) {
+      const p = el('div', 'ow-plate', plates);
+      this.plates[i] = el('i', null, p);
     }
 
-    // Heartbeat: phase 0..1 per beat, with a double-thump envelope.
+    this.hpShown = 1;
+    this._lastHp = -1;
+    this.hurt = 0;
+    this.flashT = 1;
     this.beatPhase = 0;
-    this.pulse = 0;
-    this.effect = 0; // 0..1 overall low-health treatment weight
+    this.beatEnergy = 0;
+    this.regenT = 1;
+    this.armourShown = 0;
+    this._lastBeat = 0;
+    this.onBeat = null; // set by index for the audio cue
 
-    this._payload = { amount: 0, from: new THREE.Vector3(), health: 0, direction: 0, critical: false };
-    this._statePayload = {
-      health: HEALTH.max, fraction: 1, low: false, critical: false,
-      regenerating: false, suppression: 0, dead: false,
-    };
-    this._emitTimer = 0;
-    this._lastEmitHealth = HEALTH.max;
-    this._beat = { strength: 0, fraction: 1 };
+    setStyle(this.bloodWrap, 'opacity', '0');
+    setStyle(this.desat, 'display', 'none');
+    setStyle(this.flash, 'opacity', '0');
+    setStyle(this.beat, 'opacity', '0');
   }
 
-  get fraction() {
-    return clamp01(this.value / this.max);
+  onDamage(intensity = 1) {
+    this.flashT = 0;
+    this.flashPeak = 0.35 + 0.65 * clamp01(intensity);
   }
 
-  get low() {
-    return this.fraction < HEALTH.lowThreshold;
+  onRegenStart() {
+    this.regenT = 0;
   }
 
-  get critical() {
-    return this.fraction < HEALTH.criticalThreshold;
-  }
+  /** @param {object} s { health, maxHealth, armour, maxArmour, regen:bool } */
+  update(dt, s) {
+    const h = clamp01((s.health ?? 100) / (s.maxHealth || 100));
+    const targetHurt = clamp01((0.78 - h) / 0.78) ** 1.3;
+    this.hurt = damp(this.hurt, targetHurt, 7, dt);
+    const hurt = this.hurt;
 
-  reset(full = true) {
-    if (full) this.value = this.max;
-    this.dead = false;
-    this.suppression = 0;
-    this.hitFlash = 0;
-    this.lastDamageTime = -100;
-    for (let k = 0; k < this.indicators.length; k++) this.indicators[k].active = false;
-  }
-
-  /* ==================================================================== */
-
-  /**
-   * @param {number} amount
-   * @param {THREE.Vector3|null} from  world position of the attacker/blast
-   * @param {object} opts { yaw, type, suppress }
-   */
-  damage(amount, from, opts = {}) {
-    if (this.dead || amount <= 0) return 0;
-    const before = this.value;
-    this.value = Math.max(0, this.value - amount);
-    this.lastDamageTime = this.ctx.time.elapsed;
-    this.regenerating = false;
-    const dealt = before - this.value;
-
-    // ---- direction in view space ---------------------------------------
-    let angle = 0;
-    if (from) {
-      const yaw = opts.yaw ?? this.ctx.camera.rotation.y;
-      const dx = from.x - this.ctx.camera.position.x;
-      const dz = from.z - this.ctx.camera.position.z;
-      // Forward at yaw is (-sin, -cos); right is (cos, -sin).
-      const f = -Math.sin(yaw) * dx - Math.cos(yaw) * dz;
-      const r = Math.cos(yaw) * dx - Math.sin(yaw) * dz;
-      angle = Math.atan2(r, f);
-      this._pushIndicator(angle, dealt, from);
-    }
-
-    // ---- felt response --------------------------------------------------
-    const severity = clamp01(dealt / 45);
-    this.hitFlash = clamp01(this.hitFlash + HEALTH.effect.hitFlash * (0.4 + severity));
-    this.addSuppression(HEALTH.suppression.perHit * (0.5 + severity));
-    if (this.rig) {
-      // Punch the camera away from the hit: pitch up, yaw and roll off-axis.
-      const s = 0.6 + severity * 1.9;
-      this.rig.addRecoil(
-        (1.1 + severity) * DEG * s * 0.7,
-        -Math.sin(angle) * (1.4 * DEG) * s,
-        -Math.sin(angle) * (2.2 * DEG) * s,
-        0.008 * s
-      );
-      this.rig.addTrauma(0.22 * s);
-    }
-
-    const p = this._payload;
-    p.amount = dealt;
-    p.health = this.value;
-    p.direction = angle;
-    p.critical = this.critical;
-    if (from) p.from.copy(from);
-    else p.from.set(this.ctx.camera.position.x, this.ctx.camera.position.y, this.ctx.camera.position.z);
-    this.ctx.events.emit('damage:taken', p);
-
-    if (this.value <= 0) {
-      this.dead = true;
-      this.ctx.events.emit('player:death', { position: this.ctx.camera.position });
-      // (one allocation on death is fine — it happens once)
-    }
-    this._emitState(true);
-    return dealt;
-  }
-
-  heal(amount) {
-    this.value = Math.min(this.max, this.value + amount);
-  }
-
-  addSuppression(a) {
-    this.suppression = clamp01(this.suppression + a);
-  }
-
-  _pushIndicator(angle, amount, from) {
-    // Reuse the slot pointing the most similar way, else the oldest.
-    let slot = null;
-    let oldest = null;
-    for (let k = 0; k < this.indicators.length; k++) {
-      const i = this.indicators[k];
-      if (!i.active) { slot = i; break; }
-      if (Math.abs(angle - i.angle) < 0.5) { slot = i; break; }
-      if (!oldest || i.life > oldest.life) oldest = i;
-    }
-    slot = slot ?? oldest ?? this.indicators[0];
-    slot.active = true;
-    slot.angle = angle;
-    slot.amount = Math.max(slot.active ? slot.amount * 0.5 : 0, amount);
-    slot.life = 0;
-    slot.worldX = from.x; slot.worldY = from.y; slot.worldZ = from.z;
-  }
-
-  /* ==================================================================== */
-
-  update(dt) {
-    const H = HEALTH;
-
-    // ---- regeneration ---------------------------------------------------
-    const since = this.ctx.time.elapsed - this.lastDamageTime;
-    if (!this.dead && this.value < this.max && since > H.regenDelay) {
-      this.regenerating = true;
-      // Ramp in so the recovery has a shape rather than a step.
-      const ramp = clamp01((since - H.regenDelay) / H.regenRamp);
-      this.value = Math.min(this.max, this.value + H.regenRate * ramp * dt);
-    } else if (this.value >= this.max) {
-      this.regenerating = false;
-    }
-
-    // ---- pools ----------------------------------------------------------
-    this.suppression = Math.max(0, this.suppression - H.suppression.decay * dt);
-    this.hitFlash = approach(this.hitFlash, 0, H.effect.hitFlashTau, dt);
-
-    for (let k = 0; k < this.indicators.length; k++) {
-      const i = this.indicators[k];
-      if (!i.active) continue;
-      i.life += dt;
-      if (i.life > H.indicatorTime) i.active = false;
-    }
-
-    // ---- low-health treatment weight ------------------------------------
-    const f = this.fraction;
-    const target = clamp01((H.lowThreshold - f) / H.lowThreshold);
-    this.effect = approach(this.effect, target, 0.25, dt);
-
-    // ---- heartbeat ------------------------------------------------------
-    if (this.effect > 0.02) {
-      const freq = lerp(H.effect.heartbeatMin, H.effect.heartbeatMax, clamp01(1 - f / H.lowThreshold));
-      this.beatPhase += dt * freq;
-      if (this.beatPhase >= 1) {
-        this.beatPhase -= Math.floor(this.beatPhase);
-        this._beat.strength = this.effect;
-        this._beat.fraction = f;
-        this.ctx.events.emit('player:heartbeat', this._beat);
+    // --- heartbeat --------------------------------------------------------
+    const beatIntensity = clamp01((0.5 - h) / 0.5);
+    if (beatIntensity > 0.02) {
+      const hz = lerp(1.15, 2.35, beatIntensity);
+      this.beatPhase += dt * hz;
+      const p = this.beatPhase % 1;
+      // systole + weaker diastole
+      const thump =
+        Math.exp(-((p / 0.085) ** 2)) + 0.55 * Math.exp(-(((p - 0.235) / 0.1) ** 2));
+      this.beatEnergy = thump * beatIntensity;
+      const beatIndex = Math.floor(this.beatPhase);
+      if (beatIndex !== this._lastBeat) {
+        this._lastBeat = beatIndex;
+        this.onBeat?.(beatIntensity);
       }
-      // lub-dub: two gaussian thumps 0.16 of a cycle apart
-      const t = this.beatPhase;
-      const thump = (c, w, g) => g * Math.exp(-((t - c) * (t - c)) / (2 * w * w));
-      this.pulse = (thump(0.06, 0.035, 1) + thump(0.22, 0.045, 0.62)) * this.effect;
     } else {
+      this.beatEnergy = damp(this.beatEnergy, 0, 6, dt);
       this.beatPhase = 0;
-      this.pulse = 0;
     }
 
-    // ---- suppression feel ------------------------------------------------
-    if (this.rig && this.suppression > 0.02) {
-      this.rig.addTrauma(this.suppression * H.suppression.shakeScale * dt);
+    // --- regeneration breath ---------------------------------------------
+    if (this.regenT < 1) this.regenT = Math.min(1, this.regenT + dt / 1.8);
+    const regenPulse = s.regen ? 0.12 * (1 - ease.outCubic(this.regenT)) : 0;
+
+    const bloodA = clamp01(hurt * 1.05 + this.beatEnergy * 0.16);
+    setStyle(this.bloodWrap, 'opacity', bloodA.toFixed(3));
+    setStyle(this.bloodWrap, 'display', bloodA < 0.004 ? 'none' : '');
+    const bs = 1 + this.beatEnergy * 0.022 + regenPulse * 0.12;
+    setStyle(this.bloodWrap, 'transform', `scale(${bs.toFixed(4)})`);
+
+    const beatA = clamp01(this.beatEnergy * 0.55);
+    setStyle(this.beat, 'opacity', beatA.toFixed(3));
+    setStyle(this.beat, 'display', beatA < 0.004 ? 'none' : '');
+
+    // backdrop-filter is expensive: only mount the element when it does work
+    const desatA = clamp01(hurt * 0.8);
+    setStyle(this.desat, 'display', desatA < 0.01 ? 'none' : '');
+    setStyle(this.desat, 'opacity', desatA.toFixed(3));
+
+    if (this.flashT < 1) {
+      this.flashT = Math.min(1, this.flashT + dt / 0.19);
+      const a = (this.flashPeak ?? 1) * (1 - ease.outQuad(this.flashT)) * 0.8;
+      setStyle(this.flash, 'opacity', a.toFixed(3));
+      setStyle(this.flash, 'display', '');
+    } else {
+      setStyle(this.flash, 'display', 'none');
     }
 
-    this._emitTimer -= dt;
-    if (this._emitTimer <= 0) {
-      this._emitTimer = 0.1;
-      if (Math.abs(this.value - this._lastEmitHealth) > 0.4) this._emitState(false);
+    // --- vitals readout ---------------------------------------------------
+    const maxH = s.maxHealth || 100;
+    const hp = Math.max(0, Math.min(maxH, s.health ?? maxH));
+    // the bar chases the value so a burst reads as a slide, not a jump; the
+    // numeral is the truth and updates immediately
+    this.hpShown = damp(this.hpShown, h, 16, dt);
+    setStyle(this.hpFill, 'transform', `scaleX(${clamp01(this.hpShown).toFixed(4)})`);
+    const shownHp = Math.round(hp);
+    if (shownHp !== this._lastHp) {
+      this._lastHp = shownHp;
+      setText(this.hpVal, shownHp);
+      setText(this.hpMax, '/' + Math.round(maxH));
+    }
+    setClass(this.vitals, 'low', h <= 0.55 && h > 0.28);
+    setClass(this.vitals, 'crit', h <= 0.28);
+    // the numeral pulses on the same heartbeat as the vignette
+    setStyle(this.hpNum, 'transform', `scale(${(1 + this.beatEnergy * 0.05).toFixed(3)})`);
+
+    // --- armour plates ----------------------------------------------------
+    const maxA = s.maxArmour || 150;
+    const armour = Math.max(0, s.armour ?? 0);
+    this.armourShown = damp(this.armourShown, armour > 0 ? 1 : 0, 10, dt);
+    setStyle(this.armour, 'opacity', this.armourShown.toFixed(3));
+    setStyle(this.armour, 'display', this.armourShown < 0.01 ? 'none' : '');
+    if (this.armourShown > 0.01) {
+      const per = maxA / 3;
+      for (let i = 0; i < 3; i++) {
+        const f = clamp01((armour - i * per) / per);
+        setStyle(this.plates[i], 'transform', `scaleX(${f.toFixed(3)})`);
+        setStyle(this.plates[i], 'opacity', f > 0.001 ? '1' : '0');
+      }
     }
   }
 
-  _emitState(force) {
-    const s = this._statePayload;
-    const wasLow = s.low;
-    s.health = this.value;
-    s.fraction = this.fraction;
-    s.low = this.low;
-    s.critical = this.critical;
-    s.regenerating = this.regenerating;
-    s.suppression = this.suppression;
-    s.dead = this.dead;
-    this._lastEmitHealth = this.value;
-    s.changedLowState = wasLow !== s.low;
-    s.forced = !!force;
-    this.ctx.events.emit('player:health', s);
+  dispose() {
+    this.bloodWrap.remove();
+    this.beat.remove();
+    this.desat.remove();
+    this.flash.remove();
+    this.vitals.remove();
   }
 }

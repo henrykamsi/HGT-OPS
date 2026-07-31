@@ -1,218 +1,90 @@
 /**
- * Tileable procedural noise library (GLSL, shared by every surface generator).
+ * Procedural noise shared by the stars, the clouds and the fog.
  *
- * Everything here is *periodic*: each function takes a `per` (period, in lattice
- * cells) and wraps its hash lattice with mod(), so a texture generated over
- * uv in [0,1) with p = uv * per tiles seamlessly. Octaves double both the
- * frequency and the period, which keeps the whole fbm stack seamless.
- *
- * Hashes are sin-free (Dave Hoskins style) — sin() based hashes band badly on
- * Apple GPUs at high lattice coordinates.
+ * Kept in one chunk with an include guard so the dome (which needs all of it),
+ * the environment bake and the volumetric pass can each pull in whatever they
+ * reference without duplicating a single line of GLSL — and, more importantly,
+ * without the clouds in the sky disagreeing with the cloud shadows in the fog.
  */
 export const NOISE_GLSL = /* glsl */ `
+#ifndef SKY_NOISE
+#define SKY_NOISE
 
-// ---------------------------------------------------------------- hashes ----
-float owHash11(float p){
-  p = fract(p * 0.1031);
-  p *= p + 33.33;
-  p *= p + p;
-  return fract(p);
-}
-float owHash12(vec2 p){
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z);
-}
-vec2 owHash22(vec2 p){
-  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.xx + p3.yz) * p3.zy);
-}
-vec3 owHash32(vec2 p){
-  vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-  p3 += dot(p3, p3.yxz + 33.33);
-  return fract((p3.xxy + p3.yzz) * p3.zyx);
-}
-vec4 owHash42(vec2 p){
-  vec4 p4 = fract(vec4(p.xyxy) * vec4(0.1031, 0.1030, 0.0973, 0.1099));
-  p4 += dot(p4, p4.wzxy + 33.33);
-  return fract((p4.xxyz + p4.yzzw) * p4.zywx);
+float skHash12( vec2 p ) {
+  vec3 p3 = fract( vec3( p.xyx ) * 0.1031 );
+  p3 += dot( p3, p3.yzx + 33.33 );
+  return fract( ( p3.x + p3.y ) * p3.z );
 }
 
-// ------------------------------------------------------- gradient noise ----
-vec2 owGrad2(vec2 i, vec2 per){
-  float a = owHash12(mod(i, per) + 0.317) * 6.28318530718;
-  return vec2(cos(a), sin(a));
+float skHash13( vec3 p ) {
+  p = fract( p * 0.1031 );
+  p += dot( p, p.yzx + 33.33 );
+  return fract( ( p.x + p.y ) * p.z );
 }
 
-/** Periodic gradient (Perlin) noise. Returns ~[-1,1]. */
-float owNoise(vec2 p, vec2 per){
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  float a = dot(owGrad2(i + vec2(0.0, 0.0), per), f - vec2(0.0, 0.0));
-  float b = dot(owGrad2(i + vec2(1.0, 0.0), per), f - vec2(1.0, 0.0));
-  float c = dot(owGrad2(i + vec2(0.0, 1.0), per), f - vec2(0.0, 1.0));
-  float d = dot(owGrad2(i + vec2(1.0, 1.0), per), f - vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 1.4142;
-}
-float owNoise01(vec2 p, vec2 per){ return owNoise(p, per) * 0.5 + 0.5; }
-
-/** Periodic value noise — blockier, good for cell-ish tint variation. */
-float owValue(vec2 p, vec2 per){
-  vec2 i = floor(p), f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = owHash12(mod(i + vec2(0.0, 0.0), per) + 1.7);
-  float b = owHash12(mod(i + vec2(1.0, 0.0), per) + 1.7);
-  float c = owHash12(mod(i + vec2(0.0, 1.0), per) + 1.7);
-  float d = owHash12(mod(i + vec2(1.0, 1.0), per) + 1.7);
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+vec3 skHash33( vec3 p ) {
+  p = fract( p * vec3( 0.1031, 0.11369, 0.13787 ) );
+  p += dot( p, p.yxz + 19.19 );
+  return fract( vec3( ( p.x + p.y ) * p.z, ( p.x + p.z ) * p.y, ( p.y + p.z ) * p.x ) );
 }
 
-// ------------------------------------------------------------------ fbm ----
-float owFbm(vec2 p, vec2 per, int oct, float gain){
-  float s = 0.0, a = 0.5, n = 0.0;
-  for (int i = 0; i < 10; i++){
-    if (i >= oct) break;
-    s += a * owNoise(p, per);
+/** Interleaved gradient noise (Jimenez) — the right dither for a raymarch. */
+float skIGN( vec2 p ) {
+  return fract( 52.9829189 * fract( dot( p, vec2( 0.06711056, 0.00583715 ) ) ) );
+}
+
+float skVal2( vec2 p ) {
+  vec2 i = floor( p ), f = fract( p );
+  f = f * f * ( 3.0 - 2.0 * f );
+  return mix( mix( skHash12( i ), skHash12( i + vec2( 1, 0 ) ), f.x ),
+              mix( skHash12( i + vec2( 0, 1 ) ), skHash12( i + vec2( 1, 1 ) ), f.x ), f.y );
+}
+
+float skVal3( vec3 p ) {
+  vec3 i = floor( p ), f = fract( p );
+  f = f * f * ( 3.0 - 2.0 * f );
+  return mix(
+    mix( mix( skHash13( i + vec3( 0, 0, 0 ) ), skHash13( i + vec3( 1, 0, 0 ) ), f.x ),
+         mix( skHash13( i + vec3( 0, 1, 0 ) ), skHash13( i + vec3( 1, 1, 0 ) ), f.x ), f.y ),
+    mix( mix( skHash13( i + vec3( 0, 0, 1 ) ), skHash13( i + vec3( 1, 0, 1 ) ), f.x ),
+         mix( skHash13( i + vec3( 0, 1, 1 ) ), skHash13( i + vec3( 1, 1, 1 ) ), f.x ), f.y ), f.z );
+}
+
+const mat2 SK_ROT = mat2( 0.8, 0.6, -0.6, 0.8 );
+
+float skFbm2( vec2 p, int oct ) {
+  float a = 0.5, s = 0.0, n = 0.0;
+  for ( int i = 0; i < oct; i ++ ) {
+    s += a * skVal2( p );
     n += a;
-    p *= 2.0; per *= 2.0; a *= gain;
+    p = SK_ROT * p * 2.04 + 7.13;
+    a *= 0.5;
   }
-  return s / max(n, 1e-4);
+  return s / max( n, 1e-4 );
 }
-float owFbm01(vec2 p, vec2 per, int oct, float gain){ return owFbm(p, per, oct, gain) * 0.5 + 0.5; }
 
-/** Ridged fbm — sharp creases, good for cracks / rock. Returns [0,1]. */
-float owRidged(vec2 p, vec2 per, int oct, float gain){
-  float s = 0.0, a = 0.5, n = 0.0;
-  for (int i = 0; i < 10; i++){
-    if (i >= oct) break;
-    float v = 1.0 - abs(owNoise(p, per));
-    s += a * v * v;
+/** Ridged variant — fibrous cirrus streaks and wind-torn fog wisps. */
+float skRidge2( vec2 p, int oct ) {
+  float a = 0.5, s = 0.0, n = 0.0;
+  for ( int i = 0; i < oct; i ++ ) {
+    s += a * ( 1.0 - abs( skVal2( p ) * 2.0 - 1.0 ) );
     n += a;
-    p *= 2.0; per *= 2.0; a *= gain;
+    p = SK_ROT * p * 2.11 + 3.71;
+    a *= 0.52;
   }
-  return s / max(n, 1e-4);
+  return s / max( n, 1e-4 );
 }
 
-/** Billowy fbm — puffy clumps, good for rust blooms and clay. */
-float owBillow(vec2 p, vec2 per, int oct, float gain){
-  float s = 0.0, a = 0.5, n = 0.0;
-  for (int i = 0; i < 10; i++){
-    if (i >= oct) break;
-    s += a * abs(owNoise(p, per));
+float skFbm3( vec3 p, int oct ) {
+  float a = 0.5, s = 0.0, n = 0.0;
+  for ( int i = 0; i < oct; i ++ ) {
+    s += a * skVal3( p );
     n += a;
-    p *= 2.0; per *= 2.0; a *= gain;
+    p = p * 2.07 + vec3( 11.3, 5.1, 7.7 );
+    a *= 0.5;
   }
-  return s / max(n, 1e-4);
+  return s / max( n, 1e-4 );
 }
 
-// --------------------------------------------------------- domain warp -----
-vec2 owWarp(vec2 p, vec2 per, float amp, int oct){
-  vec2 q = vec2(owFbm(p + vec2(1.7, 9.2), per, oct, 0.5),
-                owFbm(p + vec2(8.3, 2.8), per, oct, 0.5));
-  return p + amp * q;
-}
-
-// -------------------------------------------------------------- worley -----
-/**
- * Periodic Worley/Voronoi.
- *  .x = F1 distance, .y = F2 distance, .z = hash id of the F1 cell,
- *  .w = second hash of the F1 cell.
- */
-vec4 owWorley(vec2 p, vec2 per, float jitter){
-  vec2 ip = floor(p), fp = fract(p);
-  float f1 = 8.0, f2 = 8.0;
-  vec2 id = vec2(0.0);
-  for (int y = -1; y <= 1; y++){
-    for (int x = -1; x <= 1; x++){
-      vec2 g = vec2(float(x), float(y));
-      vec2 cell = mod(ip + g, per);
-      vec2 o = owHash22(cell + 0.771) * jitter + (1.0 - jitter) * 0.5;
-      vec2 r = g + o - fp;
-      float d = dot(r, r);
-      if (d < f1){ f2 = f1; f1 = d; id = owHash22(cell + 3.117); }
-      else if (d < f2){ f2 = d; }
-    }
-  }
-  return vec4(sqrt(f1), sqrt(f2), id);
-}
-
-/**
- * Distance to the *edge* of the Voronoi cell (Quilez two-pass). Much better
- * looking crack networks than F2-F1. Returns [0, ~0.7].
- */
-float owVoronoiEdge(vec2 p, vec2 per, float jitter){
-  vec2 ip = floor(p), fp = fract(p);
-  vec2 mr = vec2(0.0), mg = vec2(0.0);
-  float md = 8.0;
-  for (int y = -1; y <= 1; y++){
-    for (int x = -1; x <= 1; x++){
-      vec2 g = vec2(float(x), float(y));
-      vec2 o = owHash22(mod(ip + g, per) + 0.771) * jitter + (1.0 - jitter) * 0.5;
-      vec2 r = g + o - fp;
-      float d = dot(r, r);
-      if (d < md){ md = d; mr = r; mg = g; }
-    }
-  }
-  md = 8.0;
-  for (int y = -2; y <= 2; y++){
-    for (int x = -2; x <= 2; x++){
-      vec2 g = mg + vec2(float(x), float(y));
-      vec2 o = owHash22(mod(ip + g, per) + 0.771) * jitter + (1.0 - jitter) * 0.5;
-      vec2 r = g + o - fp;
-      vec2 diff = r - mr;
-      if (dot(diff, diff) > 1e-5){
-        md = min(md, dot(0.5 * (mr + r), normalize(diff)));
-      }
-    }
-  }
-  return md;
-}
-
-/**
- * Crack network: warped voronoi edges, thinned and broken up so lines
- * terminate instead of forming a perfect mesh. Returns [0,1], 1 = deep crack.
- */
-float owCracks(vec2 p, vec2 per, float jitter, float width, float breakUp){
-  vec2 wp = owWarp(p, per, 0.20, 3);
-  float e = owVoronoiEdge(wp, per, jitter);
-  float c = 1.0 - smoothstep(0.0, width, e);
-  // Break the network so it reads as damage, not as a net.
-  float mask = owFbm01(p * 1.7 + 11.3, per * 1.7, 4, 0.55);
-  c *= smoothstep(breakUp, breakUp + 0.28, mask);
-  return clamp(c, 0.0, 1.0);
-}
-
-// ------------------------------------------------------------ utilities ----
-float owSat(float x){ return clamp(x, 0.0, 1.0); }
-vec3  owSat3(vec3 x){ return clamp(x, 0.0, 1.0); }
-float owRemap(float x, float a, float b, float c, float d){
-  return c + (d - c) * clamp((x - a) / max(b - a, 1e-5), 0.0, 1.0);
-}
-vec2 owRot(vec2 p, float a){
-  float s = sin(a), c = cos(a);
-  return mat2(c, -s, s, c) * p;
-}
-/** sRGB hex-ish helper: authoring colours in gamma space, output linear. */
-vec3 owSRGB(vec3 c){
-  return mix(pow((c + 0.055) / 1.055, vec3(2.4)), c / 12.92, step(c, vec3(0.04045)));
-}
-/**
- * Anisotropic shear that preserves tileability: 'k' and 'stretch' must be
- * integers so the lattice still wraps on 'per'.
- */
-vec2 owShear(vec2 p, float k, float stretch){
-  return vec2(p.x + p.y * k, p.y * stretch);
-}
-vec2 owShearPer(vec2 per, float stretch){
-  return vec2(per.x, per.y * stretch);
-}
-
-/** Scratch lines: long thin streaks running along a sheared axis. [0,1]. */
-float owScratches(vec2 p, vec2 per, float stretch, float k, float thin){
-  vec2 q = owShear(p, k, stretch);
-  vec2 qper = owShearPer(per, stretch);
-  float n = owFbm01(q, qper, 4, 0.5);
-  return smoothstep(thin, thin + 0.06, n) * (1.0 - smoothstep(thin + 0.06, thin + 0.2, n));
-}
+#endif
 `;

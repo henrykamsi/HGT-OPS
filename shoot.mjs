@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 /**
- * Screenshot the standalone materials preview (dev tool, not shipped).
+ * DEV ONLY — screenshot the standalone character rig (src/ai/preview.html).
+ * Mirrors tools/capture.mjs so the soldier model and its animation can be
+ * iterated on while the rest of the game is mid-edit.
  *
- *   node src/materials/shoot.mjs --view=wall --out=/tmp/mat-wall.png --port=5202
+ *   node src/ai/shoot.mjs --view=front --variant=vanguard --out=/tmp/ai-front.png
  */
 import { chromium } from 'playwright';
 import { spawn } from 'node:child_process';
@@ -17,12 +19,11 @@ const args = Object.fromEntries(
   })
 );
 
-const PORT = Number(args.port ?? 5202);
-const W = Number(args.w ?? 1600);
-const H = Number(args.h ?? 900);
-const VIEW = args.view ?? 'board';
-const OUT = resolve(args.out ?? `/tmp/mat-${VIEW}.png`);
-const ROOT = resolve(import.meta.dirname, '../..');
+const PORT = Number(args.port ?? 5211);
+const W = Number(args.w ?? 1280);
+const H = Number(args.h ?? 1600);
+const OUT = resolve(args.out ?? `/tmp/ai-${args.view ?? 'front'}.png`);
+const SETTLE = Number(args.settle ?? 12);
 
 const portOpen = (port) =>
   new Promise((res) => {
@@ -31,14 +32,15 @@ const portOpen = (port) =>
     s.setTimeout(400, () => (s.destroy(), res(false)));
   });
 
+const root = resolve(import.meta.dirname, '../..');
 let server = null;
 if (!(await portOpen(PORT))) {
-  server = spawn(resolve(ROOT, 'node_modules/.bin/vite'), ['--port', String(PORT), '--strictPort'], {
-    cwd: ROOT,
+  server = spawn(resolve(root, 'node_modules/.bin/vite'), ['--port', String(PORT), '--strictPort'], {
+    cwd: root,
     stdio: 'ignore',
   });
   let up = false;
-  for (let i = 0; i < 160 && !up; i++) {
+  for (let i = 0; i < 120 && !up; i++) {
     await new Promise((r) => setTimeout(r, 250));
     up = await portOpen(PORT);
   }
@@ -54,7 +56,6 @@ const browser = await chromium.launch({
     '--use-angle=metal',
     '--ignore-gpu-blocklist',
     '--enable-gpu-rasterization',
-    '--disable-frame-rate-limit',
     '--force-color-profile=srgb',
     '--hide-scrollbars',
   ],
@@ -64,31 +65,32 @@ const logs = [];
 page.on('console', (m) => logs.push(`[${m.type()}] ${m.text()}`));
 page.on('pageerror', (e) => logs.push(`[pageerror] ${e.message}\n${e.stack ?? ''}`));
 
+const qs = new URLSearchParams();
+for (const k of ['view', 'variant', 'clip', 'phase', 'aim']) if (args[k]) qs.set(k, args[k]);
+
 let failed = null;
 try {
-  const extra = (args.m ? `&m=${encodeURIComponent(args.m)}` : '') + (args.dbg ? `&dbg=${args.dbg}` : '');
-  await page.goto(`http://127.0.0.1:${PORT}/src/materials/preview.html?view=${VIEW}${extra}`, {
+  await page.goto(`http://127.0.0.1:${PORT}/src/ai/preview.html?${qs}`, {
     waitUntil: 'domcontentloaded',
     timeout: 60000,
   });
   await page.waitForFunction('window.__READY__ === true', null, { timeout: 60000 });
   await page.evaluate(
-    () =>
-      new Promise((d) => {
+    (n) =>
+      new Promise((done) => {
         let i = 0;
-        const t = () => (++i >= 12 ? d() : requestAnimationFrame(t));
-        requestAnimationFrame(t);
-      })
+        const tick = () => (++i >= n ? done() : requestAnimationFrame(tick));
+        requestAnimationFrame(tick);
+      }),
+    SETTLE
   );
   mkdirSync(dirname(OUT), { recursive: true });
   await page.screenshot({ path: OUT, type: 'png' });
-  const info = await page.evaluate('window.__INFO__ ?? null');
-  console.log(JSON.stringify({ ok: true, out: OUT, view: VIEW, info }, null, 2));
+  console.log(JSON.stringify({ ok: true, out: OUT, view: args.view ?? 'front' }));
 } catch (e) {
   failed = e;
 }
-const errs = logs.filter((l) => /error|Error|THREE\./.test(l));
-console.error((errs.length ? errs : logs).slice(0, 40).join('\n'));
+if (failed || args.verbose) console.error(logs.slice(-40).join('\n'));
 await browser.close();
 if (server) server.kill();
 if (failed) {
